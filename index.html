@@ -448,7 +448,11 @@ const INK_WARN_TEXT = {
 };
 const INK_CORE_SRC = String.raw`
 // ── インキ割合の解析コア（Worker内で実行。テンプレート文字列は使わないこと） ──
-function analyzePdf(mupdf, buf, bleedMM, dpi, maxPages) {
+// opts: { bleedMM, dpi, maxPages, prodW, prodH, overrides: [[x,y] or null, ...]（仕上がり左上の位置mm、ページごと） }
+function analyzePdf(mupdf, buf, opts) {
+  var bleedMM = opts.bleedMM || 0, dpi = opts.dpi || 150, maxPages = opts.maxPages || 2;
+  var prodW = opts.prodW || 0, prodH = opts.prodH || 0, overrides = opts.overrides || [];
+  var mm2pt = 72 / 25.4;
   var GRAY = mupdf.ColorSpace.DeviceGray, CMYK = mupdf.ColorSpace.DeviceCMYK;
   var PROC = { C: 0, M: 1, Y: 2, K: 3 };
   var ALIAS = { Cyan: "C", Magenta: "M", Yellow: "Y", Black: "K" };
@@ -470,6 +474,7 @@ function analyzePdf(mupdf, buf, bleedMM, dpi, maxPages) {
     var hasTrim = false;
     try { var po = page.getObject(); hasTrim = !po.get("TrimBox").isNull(); } catch (e) { hasTrim = false; }
     var trim = hasTrim ? page.getBounds("TrimBox") : media;
+    var vLines = [], hLines = []; // トンボ候補の細い縦線・横線（ページ座標pt）
 
     // 色一覧
     var inks = [], inkType = {};
@@ -483,8 +488,30 @@ function analyzePdf(mupdf, buf, bleedMM, dpi, maxPages) {
       else if (t === "Indexed") { warn.indexed = 1; ["C", "M", "Y", "K"].forEach(function (n) { addInk(n, "process"); }); }
       else warn["cs_" + t] = 1;
     }
+    function addSeg(x0, y0, x1, y1) {
+      var dx = Math.abs(x1 - x0), dy = Math.abs(y1 - y0);
+      if (dx < 0.3 && dy >= 3 * mm2pt && dy <= 40 * mm2pt) vLines.push((x0 + x1) / 2);
+      else if (dy < 0.3 && dx >= 3 * mm2pt && dx <= 40 * mm2pt) hLines.push((y0 + y1) / 2);
+    }
+    function tx(m, x, y) { return [m[0] * x + m[2] * y + m[4], m[1] * x + m[3] * y + m[5]]; }
+    function collectStroke(p, m) {
+      var cur = null, start = null;
+      p.walk({
+        moveTo: function (x, y) { cur = tx(m, x, y); start = cur; },
+        lineTo: function (x, y) { var q = tx(m, x, y); if (cur) addSeg(cur[0], cur[1], q[0], q[1]); cur = q; },
+        curveTo: function (a, b, c, d, x, y) { cur = tx(m, x, y); },
+        closePath: function () { if (cur && start) addSeg(cur[0], cur[1], start[0], start[1]); cur = start; }
+      });
+    }
+    var ZERO_STROKE = new mupdf.StrokeState({ lineWidth: 0, lineCap: "Butt", lineJoin: "Miter", miterLimit: 10 });
+    function collectFill(p, m) {
+      // アウトライン化されたトンボ（細長い塗りの矩形）
+      var b = p.getBounds(ZERO_STROKE, m), w = b[2] - b[0], h = b[3] - b[1];
+      if (w < 1.6 && h >= 3 * mm2pt && h <= 40 * mm2pt) vLines.push((b[0] + b[2]) / 2);
+      else if (h < 1.6 && w >= 3 * mm2pt && w <= 40 * mm2pt) hLines.push((b[1] + b[3]) / 2);
+    }
     var scanDev = new mupdf.Device({
-      fillPath: function (p, e, m, cs) { seen(cs); }, strokePath: function (p, s, m, cs) { seen(cs); },
+      fillPath: function (p, e, m, cs) { seen(cs); collectFill(p, m); }, strokePath: function (p, s, m, cs) { seen(cs); collectStroke(p, m); },
       fillText: function (t, m, cs) { seen(cs); }, strokeText: function (t, s, m, cs) { seen(cs); },
       fillImageMask: function (i, m, cs) { seen(cs); }, fillImage: function (i) { seen(i.getColorSpace()); },
       fillShade: function () { warn.shade = 1; ["C", "M", "Y", "K"].forEach(function (n) { addInk(n, "process"); }); }
@@ -532,12 +559,57 @@ function analyzePdf(mupdf, buf, bleedMM, dpi, maxPages) {
       return mask ? new mupdf.Image(out, mask) : new mupdf.Image(out);
     }
 
-    // 計測範囲：仕上がり（TrimBox）＋ドブ、用紙（MediaBox）からははみ出さない
-    var bl = bleedMM / 25.4 * 72;
+    // 仕上がり位置の決め方（優先順）
+    //  1. 手動指定（プレビューで動かした位置）
+    //  2. PDFの仕上がり指定（TrimBox）が製品サイズと同じ
+    //  3. トンボ検出：細い縦線・横線のうち、製品サイズとちょうど同じ間隔で並ぶ組
+    //  4. 見つからなければ用紙の中央に仮置き（要確認）
+    var tW = (trim[2] - trim[0]) / mm2pt, tH = (trim[3] - trim[1]) / mm2pt;
+    var source = hasTrim ? "trimbox" : "media";
+    function near(a, b) { return Math.abs(a - b) <= 1; }
+    function pairs(vals, len) {
+      // 0.25pt単位でまとめて本数を数え、間隔がlen（±0.5mm）の組で本数が最大のものを返す
+      var cnt = {};
+      vals.forEach(function (v) { var k = Math.round(v * 4) / 4; cnt[k] = (cnt[k] || 0) + 1; });
+      var keys = Object.keys(cnt).map(Number).sort(function (a, b) { return a - b; });
+      var best = null;
+      for (var i = 0; i < keys.length; i++) for (var j = i + 1; j < keys.length; j++) {
+        var d = keys[j] - keys[i];
+        if (Math.abs(d - len) <= 0.5 * mm2pt) { var sc2 = cnt[keys[i]] + cnt[keys[j]]; if (!best || sc2 > best.score) best = { a: keys[i], b: keys[j], score: sc2 }; }
+      }
+      return best;
+    }
+    if (prodW > 0 && prodH > 0) {
+      var ov = overrides[pi];
+      var mw = (media[2] - media[0]) / mm2pt, mh = (media[3] - media[1]) / mm2pt;
+      var pw = prodW, ph = prodH;
+      if ((mw > mh) !== (pw > ph)) { var sw = pw; pw = ph; ph = sw; } // 用紙の向きに合わせる
+      if (ov) {
+        source = "manual";
+        trim = [media[0] + ov[0] * mm2pt, media[1] + ov[1] * mm2pt, media[0] + (ov[0] + ov[2]) * mm2pt, media[1] + (ov[1] + ov[3]) * mm2pt];
+      } else if (hasTrim && ((near(tW, prodW) && near(tH, prodH)) || (near(tW, prodH) && near(tH, prodW)))) {
+        source = "trimbox";
+      } else {
+        var found = null;
+        [[prodW, prodH], [prodH, prodW]].forEach(function (o) {
+          var px2 = pairs(vLines, o[0] * mm2pt), py2 = pairs(hLines, o[1] * mm2pt);
+          if (px2 && py2 && px2.score >= 2 && py2.score >= 2 && (!found || px2.score + py2.score > found.score)) found = { r: [px2.a, py2.a, px2.b, py2.b], score: px2.score + py2.score };
+        });
+        if (found) { trim = found.r; source = "tombo"; }
+        else if (tW > pw + 1 || tH > ph + 1 || !hasTrim) {
+          var cx = (trim[0] + trim[2]) / 2, cy = (trim[1] + trim[3]) / 2;
+          var hw = Math.min(tW, pw) * mm2pt / 2, hh = Math.min(tH, ph) * mm2pt / 2;
+          trim = [cx - hw, cy - hh, cx + hw, cy + hh];
+          source = "center";
+        }
+      }
+    }
+    var bl = bleedMM * mm2pt;
     var area = [Math.max(media[0], trim[0] - bl), Math.max(media[1], trim[1] - bl), Math.min(media[2], trim[2] + bl), Math.min(media[3], trim[3] + bl)];
     var sc = dpi / 72, mtx = mupdf.Matrix.scale(sc, sc);
     var bbox = area.map(function (v) { return Math.round(v * sc); });
 
+    var acc = null; // 1色換算用：全色の濃さを画素ごとに合計
     function measure(ink) {
       var pix = new mupdf.Pixmap(GRAY, bbox, false); pix.clear(255);
       var draw = new mupdf.DrawDevice(mupdf.Matrix.identity, pix);
@@ -571,17 +643,26 @@ function analyzePdf(mupdf, buf, bleedMM, dpi, maxPages) {
       });
       page.run(proxy, mtx); proxy.close(); draw.close();
       var px = pix.getPixels(), s = 0;
-      for (var i = 0; i < px.length; i++) s += 255 - px[i];
+      if (!acc) acc = new Uint16Array(px.length);
+      for (var i = 0; i < px.length; i++) { var d = 255 - px[i]; s += d; acc[i] = Math.min(255, acc[i] + d); }
       return s / (px.length * 255);
     }
 
     var pt2mm = 25.4 / 72;
+    // プレビュー用の縮小画像（用紙全体）
+    var ts = Math.min(1, 640 / Math.max(media[2] - media[0], media[3] - media[1]));
+    var thumbPix = page.toPixmap(mupdf.Matrix.scale(ts, ts), mupdf.ColorSpace.DeviceRGB, false, true, "View", "MediaBox");
+    var thumb = thumbPix.asPNG().slice();
     var res = inks.map(function (n) { return { name: n, type: inkType[n], ratio: measure(n) }; });
     res.sort(function (a, b) { return (a.type === b.type ? 0 : a.type === "spot" ? -1 : 1); });
+    var solo = 0;
+    if (acc) { for (var j = 0; j < acc.length; j++) solo += acc[j]; solo = solo / (acc.length * 255); }
     pages.push({
       index: pi,
       hasTrim: hasTrim,
-      trimW: (trim[2] - trim[0]) * pt2mm, trimH: (trim[3] - trim[1]) * pt2mm,
+      trimW: tW, trimH: tH, solo: solo, source: source, thumb: thumb,
+      mediaW: (media[2] - media[0]) * pt2mm, mediaH: (media[3] - media[1]) * pt2mm,
+      trimRect: [(trim[0] - media[0]) * pt2mm, (trim[1] - media[1]) * pt2mm, (trim[2] - trim[0]) * pt2mm, (trim[3] - trim[1]) * pt2mm],
       areaW: (area[2] - area[0]) * pt2mm, areaH: (area[3] - area[1]) * pt2mm,
       inks: res,
       warnings: Object.keys(warn)
@@ -599,7 +680,7 @@ const inkPending = {};
 function getInkWorker() {
   if (inkWorker) return inkWorker;
   const src = 'import * as mupdf from "' + MUPDF_URL + '";\n' + INK_CORE_SRC +
-    '\nself.onmessage = function (e) { var d = e.data; try { self.postMessage({ id: d.id, ok: true, result: analyzePdf(mupdf, new Uint8Array(d.buf), d.bleedMM, d.dpi, 2) }); } catch (err) { self.postMessage({ id: d.id, ok: false, error: String((err && err.message) || err) }); } };' +
+    '\nself.onmessage = function (e) { var d = e.data; try { self.postMessage({ id: d.id, ok: true, result: analyzePdf(mupdf, new Uint8Array(d.buf), d.opts) }); } catch (err) { self.postMessage({ id: d.id, ok: false, error: String((err && err.message) || err) }); } };' +
     '\nself.postMessage({ ready: true });';
   // MuPDFの読み込みが終わる前に送ったメッセージは捨てられるため、ready を受けてから送る
   let readyResolve;
@@ -615,13 +696,56 @@ function getInkWorker() {
   };
   return inkWorker;
 }
-function analyzeInkPdf(buf, bleedMM) {
+function analyzeInkPdf(buf, opts) {
   return new Promise((resolve, reject) => {
     const id = ++inkWorkerSeq; inkPending[id] = { resolve, reject };
     const copy = buf.slice(0);
     const w = getInkWorker();
-    inkReady.then(() => w.postMessage({ id, buf: copy, bleedMM, dpi: INK_DPI }, [copy]));
+    inkReady.then(() => w.postMessage({ id, buf: copy, opts: { dpi: INK_DPI, maxPages: 2, ...opts } }, [copy]));
   });
+}
+
+// 仕上がり位置のプレビュー：PDFの縮小画像に仕上がり枠（青）とドブ（破線）を重ね、ドラッグで位置を直せる
+const INK_SOURCE_TEXT = { trimbox: "PDFの仕上がり指定", tombo: "トンボから検出", manual: "手動で調整", center: "⚠ トンボが見つからないため中央に仮置き", media: "用紙全体" };
+function InkPagePreview({ side, page, bleed, onMove, onReset }) {
+  const url = useMemo(() => URL.createObjectURL(new Blob([page.thumb], { type: "image/png" })), [page.thumb]);
+  useEffect(() => () => URL.revokeObjectURL(url), [url]);
+  const [drag, setDrag] = useState(null); // {sx, sy, x0, y0, dx, dy}
+  const svgRef = useRef(null);
+  const [x0, y0, w, h] = page.trimRect;
+  const dx = drag ? drag.dx : 0, dy = drag ? drag.dy : 0;
+  const tx = x0 + dx, ty = y0 + dy;
+  const mmPerPx = () => { const r = svgRef.current.getBoundingClientRect(); return page.mediaW / r.width; };
+  const down = e => { e.preventDefault(); e.currentTarget.setPointerCapture(e.pointerId); setDrag({ sx: e.clientX, sy: e.clientY, dx: 0, dy: 0 }); };
+  const move = e => { if (!drag) return; const k = mmPerPx(); setDrag(d => ({ ...d, dx: (e.clientX - d.sx) * k, dy: (e.clientY - d.sy) * k })); };
+  const up = () => { if (!drag) return; const d = drag; setDrag(null); if (Math.abs(d.dx) > 0.05 || Math.abs(d.dy) > 0.05) onMove([Math.round((x0 + d.dx) * 10) / 10, Math.round((y0 + d.dy) * 10) / 10, w, h]); };
+  const nudge = (ddx, ddy) => onMove([Math.round((x0 + ddx) * 10) / 10, Math.round((y0 + ddy) * 10) / 10, w, h]);
+  const warnSrc = page.source === "center";
+  const btn = { fontSize: 11, width: 24, height: 22, border: "1px solid #E2E8F0", borderRadius: 4, background: "#fff", color: "#475569", cursor: "pointer", padding: 0 };
+  return (
+    <div style={{ border: `1px solid ${warnSrc ? "#FCD34D" : "#E2E8F0"}`, background: warnSrc ? "#FFFBEB" : "#F8FAFC", borderRadius: 8, padding: 8 }}>
+      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 6, gap: 6 }}>
+        <span style={{ fontSize: 11, fontWeight: 600, color: "#475569" }}>{side}面　<span style={{ fontWeight: 400, color: warnSrc ? "#B45309" : "#64748B" }}>{INK_SOURCE_TEXT[page.source] || ""}</span></span>
+        {page.source === "manual" && <button onClick={onReset} style={{ fontSize: 10, padding: "1px 6px", border: "1px solid #E2E8F0", borderRadius: 4, background: "#fff", color: "#64748B", cursor: "pointer" }}>自動に戻す</button>}
+      </div>
+      <div style={{ position: "relative", lineHeight: 0, width: `min(100%, ${Math.round(260 * page.mediaW / page.mediaH)}px)`, margin: "0 auto" }}>
+        <img src={url} alt="" style={{ width: "100%", display: "block", border: "1px solid #CBD5E1" }} draggable={false} />
+        <svg ref={svgRef} viewBox={`0 0 ${page.mediaW} ${page.mediaH}`} preserveAspectRatio="none" style={{ position: "absolute", inset: 0, width: "100%", height: "100%" }}
+          onPointerMove={move} onPointerUp={up} onPointerCancel={up}>
+          <path fillRule="evenodd" fill="rgba(15,23,42,0.35)" d={`M0 0H${page.mediaW}V${page.mediaH}H0Z M${tx - bleed} ${ty - bleed}h${w + bleed * 2}v${h + bleed * 2}h${-(w + bleed * 2)}Z`} pointerEvents="none" />
+          {bleed > 0 && <rect x={tx - bleed} y={ty - bleed} width={w + bleed * 2} height={h + bleed * 2} fill="none" stroke="#3B82F6" strokeWidth={0.6} strokeDasharray="2 1.5" vectorEffect="non-scaling-stroke" pointerEvents="none" />}
+          <rect x={tx} y={ty} width={w} height={h} fill="rgba(59,130,246,0.06)" stroke="#2563EB" strokeWidth={1.5} vectorEffect="non-scaling-stroke" style={{ cursor: drag ? "grabbing" : "grab" }} onPointerDown={down} />
+        </svg>
+      </div>
+      <div style={{ display: "flex", alignItems: "center", gap: 4, marginTop: 6, fontSize: 10, color: "#94A3B8" }}>
+        <span style={{ flex: 1 }}>青枠＝仕上がり（ドラッグで移動）　左 {tx.toFixed(1)} / 上 {ty.toFixed(1)}mm</span>
+        <button style={btn} onClick={() => nudge(-0.5, 0)} title="左へ0.5mm">←</button>
+        <button style={btn} onClick={() => nudge(0, -0.5)} title="上へ0.5mm">↑</button>
+        <button style={btn} onClick={() => nudge(0, 0.5)} title="下へ0.5mm">↓</button>
+        <button style={btn} onClick={() => nudge(0.5, 0)} title="右へ0.5mm">→</button>
+      </div>
+    </div>
+  );
 }
 
 function InkDrop({ label, slot, onFile, onClear }) {
@@ -658,27 +782,35 @@ function InkPanel({ designW, designH, bleed, faces, copies, paperW, paperH, onAp
   const [coef, setCoef] = useState(() => lsGet("meiwa-ink-coef", {}));
   const [loss, setLoss] = useState(() => lsGet("meiwa-ink-loss", INK_LOSS_DEFAULT));
   const [showCmyk, setShowCmyk] = useState(false);
+  const [solo, setSolo] = useState(false);        // 特色1色として計算（データの色に関係なく濃さで計算）
+  const [soloName, setSoloName] = useState("特色");
   useEffect(() => lsSet("meiwa-ink-coef", coef), [coef]);
   useEffect(() => lsSet("meiwa-ink-loss", loss), [loss]);
 
-  const run = (key, name, buf) => {
-    setFiles(f => ({ ...f, [key]: { name, buf, loading: true } }));
-    analyzeInkPdf(buf, bleed)
-      .then(result => setFiles(f => (f[key] && f[key].buf === buf ? { ...f, [key]: { name, buf, result } } : f)))
-      .catch(err => setFiles(f => (f[key] && f[key].buf === buf ? { ...f, [key]: { name, buf, error: err.message } } : f)));
+  // ov：ページごとの手動の仕上がり位置 [x, y, w, h]（mm、用紙の左上から）
+  const run = (key, name, buf, ov = []) => {
+    const token = {};
+    setFiles(f => ({ ...f, [key]: { ...(f[key] && f[key].buf === buf ? f[key] : {}), name, buf, ov, token, loading: true, error: null } }));
+    analyzeInkPdf(buf, { bleedMM: bleed, prodW: designW, prodH: designH, overrides: ov })
+      .then(result => setFiles(f => (f[key] && f[key].token === token ? { ...f, [key]: { name, buf, ov, result } } : f)))
+      .catch(err => setFiles(f => (f[key] && f[key].token === token ? { ...f, [key]: { name, buf, ov, error: err.message } } : f)));
   };
+  const setOverride = (key, idx, rect) => { const s = files[key]; if (!s || !s.buf) return; const ov = [...(s.ov || [])]; ov[idx] = rect; run(key, s.name, s.buf, ov); };
   const onFile = (key) => (file) => {
     if (!/\.pdf$/i.test(file.name) && file.type !== "application/pdf") { setFiles(f => ({ ...f, [key]: { name: file.name, error: "PDFファイルを選んでください" } })); return; }
     file.arrayBuffer().then(buf => run(key, file.name, buf));
   };
-  // ドブ（塗り足し）が変わったら計測範囲が変わるので解析し直す
-  const bleedRef = useRef(bleed);
+  // ドブ・製品サイズが変わったら計測範囲が変わるので解析し直す（製品サイズが変わったら手動の位置は捨てる）
+  const rangeKey = `${bleed}|${designW}|${designH}`;
+  const sizeKey = `${designW}|${designH}`;
+  const rangeRef = useRef(rangeKey), sizeRef = useRef(sizeKey);
   useEffect(() => {
-    if (bleedRef.current === bleed) return;
-    bleedRef.current = bleed;
-    const t = setTimeout(() => { ["front", "back"].forEach(k => { const s = files[k]; if (s && s.buf) run(k, s.name, s.buf); }); }, 400);
+    if (rangeRef.current === rangeKey) return;
+    rangeRef.current = rangeKey;
+    const sizeChanged = sizeRef.current !== sizeKey; sizeRef.current = sizeKey;
+    const t = setTimeout(() => { ["front", "back"].forEach(k => { const s = files[k]; if (s && s.buf) run(k, s.name, s.buf, sizeChanged ? [] : s.ov || []); }); }, 400);
     return () => clearTimeout(t);
-  }, [bleed]);
+  }, [rangeKey]);
 
   // 面の割り当て：表PDFが2ページで裏が未指定なら、2ページ目を裏面として使う
   const frontPage = files.front && files.front.result ? files.front.result.pages[0] : null;
@@ -686,6 +818,8 @@ function InkPanel({ designW, designH, bleed, faces, copies, paperW, paperH, onAp
   let backFromFront = false;
   if (!files.back && files.front && files.front.result && files.front.result.pages[1]) { backPage = files.front.result.pages[1]; backFromFront = true; }
   const sides = [["表", frontPage], ["裏", backPage]].filter(([, p]) => p);
+  // プレビュー用：面 → どのファイルの何ページ目か
+  const sideSrc = { 表: ["front", 0], 裏: backFromFront ? ["front", 1] : ["back", 0] };
 
   // 枚数
   const need = faces > 0 ? Math.ceil(copies / faces) : 0;
@@ -703,16 +837,21 @@ function InkPanel({ designW, designH, bleed, faces, copies, paperW, paperH, onAp
     byName[ink.name].ratio[side] = ink.ratio;
   }));
   rows.sort((a, b) => (a.type === b.type ? 0 : a.type === "spot" ? -1 : 1));
+  // 特色1色モード：全色の濃さを合計（100%で頭打ち）した値を1つの特色として扱う
+  const soloRow = { name: soloName || "特色", type: "spot", ratio: {}, solo: true };
+  sides.forEach(([side, p]) => { soloRow.ratio[side] = p.solo; });
   const coefOf = (r) => (coef[r.name] != null ? coef[r.name] : INK_COEF_DEFAULT[r.type]);
   const usage = (r, side) => (r.ratio[side] != null ? oneM2 * r.ratio[side] * faces * sheets * coefOf(r) : null);
   const total = (r) => sides.reduce((s, [side]) => s + (usage(r, side) || 0), 0);
   const make = (r) => { const t = total(r); return t + loss.fixed + t * loss.pct / 100; };
-  const spotRows = rows.filter(r => r.type === "spot");
-  const procRows = rows.filter(r => r.type !== "spot");
+  const spotRows = solo ? [soloRow] : rows.filter(r => r.type === "spot");
+  const procRows = solo ? rows : rows.filter(r => r.type !== "spot");
 
   // サイズ照合・注意
   const notes = [];
   sides.forEach(([side, p]) => {
+    if (p.source === "center") notes.push({ side, text: "トンボが見つかりませんでした。プレビューの青枠を仕上がり位置に合わせてください" });
+    if (p.source !== "trimbox" && p.source !== "media") { p.warnings.forEach(w => notes.push({ side, text: INK_WARN_TEXT[w] || w })); return; }
     if (!p.hasTrim) notes.push({ side, text: "仕上がり（TrimBox）の指定がないため、PDFの用紙全体を仕上がりとして計算しています" });
     const tw = Math.round(p.trimW * 10) / 10, th = Math.round(p.trimH * 10) / 10;
     const same = (Math.abs(tw - designW) <= 0.5 && Math.abs(th - designH) <= 0.5) || (Math.abs(tw - designH) <= 0.5 && Math.abs(th - designW) <= 0.5);
@@ -738,7 +877,7 @@ function InkPanel({ designW, designH, bleed, faces, copies, paperW, paperH, onAp
       <td style={td}>{numIn(coefOf(r), v => setCoef(c => ({ ...c, [r.name]: v })))}</td>
       {sides.length > 1 && sides.map(([side]) => <td key={side} style={td}>{g(usage(r, side))}</td>)}
       <td style={{ ...td, fontWeight: 600 }}>{g(total(r))}</td>
-      <td style={{ ...td, fontWeight: 700, color: r.type === "spot" ? "#1D4ED8" : "#CBD5E1" }}>{r.type === "spot" ? g(make(r)) : "―"}</td>
+      <td style={{ ...td, fontWeight: 700, color: r.type === "spot" && !dim ? "#1D4ED8" : "#CBD5E1" }}>{r.type === "spot" && !dim ? g(make(r)) : "―"}</td>
     </tr>
   );
 
@@ -753,6 +892,15 @@ function InkPanel({ designW, designH, bleed, faces, copies, paperW, paperH, onAp
         <InkDrop label="表面PDF" slot={files.front && { ...files.front, note: files.front.result ? `${files.front.result.nPages}ページ` : "" }} onFile={onFile("front")} onClear={() => setFiles(f => ({ ...f, front: null }))} />
         <InkDrop label="裏面PDF（両面のとき）" slot={files.back || (backFromFront ? { name: "表面PDFの2ページ目を使用", note: "" } : null)} onFile={onFile("back")} onClear={files.back ? () => setFiles(f => ({ ...f, back: null })) : null} />
       </div>
+      {sides.length > 0 && (
+        <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8, marginBottom: 10 }}>
+          {sides.map(([side, p]) => (
+            <InkPagePreview key={side} side={side} page={p} bleed={bleed}
+              onMove={rect => setOverride(sideSrc[side][0], sideSrc[side][1], rect)}
+              onReset={() => setOverride(sideSrc[side][0], sideSrc[side][1], null)} />
+          ))}
+        </div>
+      )}
       {["front", "back"].map(k => files[k] && files[k].error && <div key={k} style={{ fontSize: 12, color: "#DC2626", marginBottom: 6 }}>⚠ {k === "front" ? "表面" : "裏面"}：{files[k].error}</div>)}
 
       <div style={{ display: "flex", flexWrap: "wrap", alignItems: "flex-end", gap: 14, marginBottom: 10 }}>
@@ -779,11 +927,23 @@ function InkPanel({ designW, designH, bleed, faces, copies, paperW, paperH, onAp
         <span style={{ color: "#94A3B8" }}>（必要 {need.toLocaleString()} ＋ 予備 {spareSheets.toLocaleString()}）</span>
       </div>
 
+      <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 10, marginBottom: 10, padding: "8px 10px", border: `1.5px solid ${solo ? "#93C5FD" : "#E2E8F0"}`, background: solo ? "#EFF6FF" : "#fff", borderRadius: 6 }}>
+        <label style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 12, color: "#1E293B", cursor: "pointer", fontWeight: 600 }}>
+          <input type="checkbox" checked={solo} onChange={e => setSolo(e.target.checked)} style={{ width: 14, height: 14 }} />
+          特色1色として計算
+        </label>
+        {solo && <>
+          <span style={{ fontSize: 12, color: "#64748B" }}>特色名</span>
+          <input value={soloName} onChange={e => setSoloName(e.target.value)} className="imp-input" style={{ width: 140, padding: "3px 6px", fontSize: 12 }} placeholder="例：DIC 156" />
+        </>}
+        <span style={{ fontSize: 10, color: "#94A3B8" }}>データが黒などで作られた1色ものの仕事用。データの色に関係なく、全部の色を合計した濃さ（100%で頭打ち）を特色の割合にします</span>
+      </div>
+
       {loading && <div style={{ fontSize: 12, color: "#64748B", padding: "8px 0" }}>解析中…（初回は解析エンジンの読み込みに数秒かかります）</div>}
 
       {notes.map((n, i) => (
-        <div key={i} style={{ fontSize: 11, color: "#B45309", marginBottom: 4, display: "flex", alignItems: "center", gap: 8 }}>
-          <span>⚠ {sides.length > 1 ? `${n.side}面：` : ""}{n.text}</span>
+        <div key={i} style={{ fontSize: 11, color: n.info ? "#64748B" : "#B45309", marginBottom: 4, display: "flex", alignItems: "center", gap: 8 }}>
+          <span>{n.info ? "ℹ " : "⚠ "}{sides.length > 1 ? `${n.side}面：` : ""}{n.text}</span>
           {n.apply && <button onClick={() => onApplySize(n.apply[0], n.apply[1])} style={{ fontSize: 11, padding: "2px 8px", border: "1.5px solid #93C5FD", borderRadius: 5, background: "#EFF6FF", color: "#1D4ED8", cursor: "pointer" }}>製品サイズに反映</button>}
         </div>
       ))}
@@ -805,9 +965,9 @@ function InkPanel({ designW, designH, bleed, faces, copies, paperW, paperH, onAp
               {procRows.length > 0 && (
                 <tr><td colSpan={9} style={{ padding: "8px 0 4px" }}>
                   <button onClick={() => setShowCmyk(s => !s)} style={{ fontSize: 11, padding: "2px 8px", border: "1px solid #E2E8F0", borderRadius: 5, background: "#fff", color: "#64748B", cursor: "pointer" }}>
-                    {showCmyk ? "▾" : "▸"} CMYK（参考）
+                    {showCmyk ? "▾" : "▸"} {solo ? "データの色（参考）" : "CMYK（参考）"}
                   </button>
-                  <span style={{ fontSize: 10, color: "#94A3B8", marginLeft: 8 }}>CMYKは製版後の版量の方が正確です</span>
+                  <span style={{ fontSize: 10, color: "#94A3B8", marginLeft: 8 }}>{solo ? "データに入っている色ごとの割合" : "CMYKは製版後の版量の方が正確です"}</span>
                 </td></tr>
               )}
               {showCmyk && procRows.map(r => renderRow(r, true))}
