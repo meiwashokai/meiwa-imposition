@@ -191,7 +191,7 @@ function calcMultiLayout(items, paperW, paperH, kuwae, kuwaeJiri, marginLR, gutt
 }
 
 // ── 単品プレビュー ────────────────────────
-function LayoutPreview({ paperW, paperH, result, rotated, bleed, kuwae, kuwaeJiri, marginLR, gutterH, gutterV, centerLayout, manualCols, manualRows, showWarning, maxCols, maxRows, svgRef, spareCalc, colGutters, rowGutters, grain }) {
+function LayoutPreview({ paperW, paperH, result, rotated, bleed, kuwae, kuwaeJiri, marginLR, gutterH, gutterV, centerLayout, manualCols, manualRows, showWarning, maxCols, maxRows, svgRef, spareCalc, colGutters, rowGutters, grain, art, artDir }) {
   const canvasW = 520, canvasH = 220, pad = 12;
   const scale = Math.min((canvasW - pad * 2) / paperW, (canvasH - pad * 2) / paperH);
   const pw = paperW * scale, ph = paperH * scale;
@@ -265,6 +265,16 @@ function LayoutPreview({ paperW, paperH, result, rotated, bleed, kuwae, kuwaeJir
         {cells.length>0 && spareR*scale>1 && <rect x={cellsRight} y={cellsTop} width={spareR*scale} height={cellsBottom-cellsTop} fill="#F59E0B" fillOpacity={0.15}/>}
         {cells.map((c,i) => {
           const fw=c.iw-bp*2, fh=c.ih-bp*2;
+          if (art) {
+            // 絵柄（仕上がり＋ドブの画像）をコマいっぱいに置き、仕上がり線を重ねる
+            const rot = artRotation(art.w, art.h, c.iw, c.ih, artDir);
+            const cx = c.x + c.iw / 2, cy = c.y + c.ih / 2, w = rot ? c.ih : c.iw, h = rot ? c.iw : c.ih;
+            return <g key={i}>
+              <image href={art.url} x={cx - w / 2} y={cy - h / 2} width={w} height={h} preserveAspectRatio="none" transform={rot ? `rotate(${rot} ${cx} ${cy})` : undefined}/>
+              {bleed>0 && <rect x={c.x} y={c.y} width={c.iw} height={c.ih} fill="none" stroke="#94A3B8" strokeWidth={0.4} strokeDasharray="2 1"/>}
+              <rect x={c.x+bp} y={c.y+bp} width={Math.max(0,fw)} height={Math.max(0,fh)} fill="none" stroke="#2563EB" strokeWidth={0.6}/>
+            </g>;
+          }
           return <g key={i}>
             {bleed>0 && <rect x={c.x} y={c.y} width={c.iw} height={c.ih} fill="#E8ECF0" fillOpacity={0.5} stroke="#94A3B8" strokeWidth={0.4} strokeDasharray="2 1"/>}
             {fw>0.5&&fh>0.5 && <rect x={c.x+bp} y={c.y+bp} width={fw} height={fh} fill="#E8ECF0" stroke="#64748B" strokeWidth={0.8}/>}
@@ -605,11 +615,13 @@ function analyzePdf(mupdf, buf, opts) {
       }
     }
     var bl = bleedMM * mm2pt;
-    var area = [Math.max(media[0], trim[0] - bl), Math.max(media[1], trim[1] - bl), Math.min(media[2], trim[2] + bl), Math.min(media[3], trim[3] + bl)];
+    // 用紙（MediaBox）からはみ出す部分は白（インキなし）として数える
+    var area = [trim[0] - bl, trim[1] - bl, trim[2] + bl, trim[3] + bl];
     var sc = dpi / 72, mtx = mupdf.Matrix.scale(sc, sc);
     var bbox = area.map(function (v) { return Math.round(v * sc); });
 
     var acc = null; // 1色換算用：全色の濃さを画素ごとに合計
+    var seps = {};   // 色ごとの1丁の版（0〜255＝インキの濃さ）。面付け後の版画像を作るのに使う
     function measure(ink) {
       var pix = new mupdf.Pixmap(GRAY, bbox, false); pix.clear(255);
       var draw = new mupdf.DrawDevice(mupdf.Matrix.identity, pix);
@@ -644,7 +656,9 @@ function analyzePdf(mupdf, buf, opts) {
       page.run(proxy, mtx); proxy.close(); draw.close();
       var px = pix.getPixels(), s = 0;
       if (!acc) acc = new Uint16Array(px.length);
-      for (var i = 0; i < px.length; i++) { var d = 255 - px[i]; s += d; acc[i] = Math.min(255, acc[i] + d); }
+      var sep = new Uint8Array(px.length);
+      for (var i = 0; i < px.length; i++) { var d = 255 - px[i]; s += d; sep[i] = d; acc[i] = Math.min(255, acc[i] + d); }
+      seps[ink] = sep;
       return s / (px.length * 255);
     }
 
@@ -653,6 +667,14 @@ function analyzePdf(mupdf, buf, opts) {
     var ts = Math.min(1, 640 / Math.max(media[2] - media[0], media[3] - media[1]));
     var thumbPix = page.toPixmap(mupdf.Matrix.scale(ts, ts), mupdf.ColorSpace.DeviceRGB, false, true, "View", "MediaBox");
     var thumb = thumbPix.asPNG().slice();
+    // 面付けプレビュー用の絵柄画像（仕上がり＋ドブの範囲、見た目どおりの色）
+    var artRect = [trim[0] - bl, trim[1] - bl, trim[2] + bl, trim[3] + bl];
+    var as = Math.min(4, 900 / Math.max(artRect[2] - artRect[0], artRect[3] - artRect[1]));
+    var artPix = new mupdf.Pixmap(mupdf.ColorSpace.DeviceRGB, artRect.map(function (v) { return Math.round(v * as); }), false);
+    artPix.clear(255);
+    var artDev = new mupdf.DrawDevice(mupdf.Matrix.identity, artPix);
+    page.run(artDev, mupdf.Matrix.scale(as, as)); artDev.close();
+    var art = artPix.asPNG().slice();
     var res = inks.map(function (n) { return { name: n, type: inkType[n], ratio: measure(n) }; });
     res.sort(function (a, b) { return (a.type === b.type ? 0 : a.type === "spot" ? -1 : 1); });
     var solo = 0;
@@ -661,10 +683,12 @@ function analyzePdf(mupdf, buf, opts) {
       index: pi,
       hasTrim: hasTrim,
       trimW: tW, trimH: tH, solo: solo, source: source, thumb: thumb,
+      art: art, artW: (artRect[2] - artRect[0]) * pt2mm, artH: (artRect[3] - artRect[1]) * pt2mm,
       mediaW: (media[2] - media[0]) * pt2mm, mediaH: (media[3] - media[1]) * pt2mm,
       trimRect: [(trim[0] - media[0]) * pt2mm, (trim[1] - media[1]) * pt2mm, (trim[2] - trim[0]) * pt2mm, (trim[3] - trim[1]) * pt2mm],
       areaW: (area[2] - area[0]) * pt2mm, areaH: (area[3] - area[1]) * pt2mm,
       inks: res,
+      seps: seps, sepW: bbox[2] - bbox[0], sepH: bbox[3] - bbox[1],
       warnings: Object.keys(warn)
     });
   }
@@ -775,18 +799,14 @@ function InkDrop({ label, slot, onFile, onClear }) {
   );
 }
 
-function InkPanel({ designW, designH, bleed, faces, copies, paperW, paperH, onApplySize }) {
-  const [files, setFiles] = useState({ front: null, back: null }); // {name, buf, result, error, loading}
-  const [spareMode, setSpareMode] = useState("pct");
-  const [spareVal, setSpareVal] = useState(5);
-  const [coef, setCoef] = useState(() => lsGet("meiwa-ink-coef", {}));
-  const [loss, setLoss] = useState(() => lsGet("meiwa-ink-loss", INK_LOSS_DEFAULT));
-  const [showCmyk, setShowCmyk] = useState(false);
-  const [solo, setSolo] = useState(false);        // 特色1色として計算（データの色に関係なく濃さで計算）
-  const [soloName, setSoloName] = useState("特色");
-  useEffect(() => lsSet("meiwa-ink-coef", coef), [coef]);
-  useEffect(() => lsSet("meiwa-ink-loss", loss), [loss]);
-
+// 入稿PDFの状態（App全体で共有：面付けプレビュー・インキ試算の両方で使う）
+function usePngUrl(bytes) {
+  const url = useMemo(() => (bytes ? URL.createObjectURL(new Blob([bytes], { type: "image/png" })) : null), [bytes]);
+  useEffect(() => () => { if (url) URL.revokeObjectURL(url); }, [url]);
+  return url;
+}
+function useInkPdf({ bleed, designW, designH }) {
+  const [files, setFiles] = useState({ front: null, back: null }); // {name, buf, ov, result, error, loading}
   // ov：ページごとの手動の仕上がり位置 [x, y, w, h]（mm、用紙の左上から）
   const run = (key, name, buf, ov = []) => {
     const token = {};
@@ -800,6 +820,7 @@ function InkPanel({ designW, designH, bleed, faces, copies, paperW, paperH, onAp
     if (!/\.pdf$/i.test(file.name) && file.type !== "application/pdf") { setFiles(f => ({ ...f, [key]: { name: file.name, error: "PDFファイルを選んでください" } })); return; }
     file.arrayBuffer().then(buf => run(key, file.name, buf));
   };
+  const clearFile = (key) => setFiles(f => ({ ...f, [key]: null }));
   // ドブ・製品サイズが変わったら計測範囲が変わるので解析し直す（製品サイズが変わったら手動の位置は捨てる）
   const rangeKey = `${bleed}|${designW}|${designH}`;
   const sizeKey = `${designW}|${designH}`;
@@ -818,8 +839,57 @@ function InkPanel({ designW, designH, bleed, faces, copies, paperW, paperH, onAp
   let backFromFront = false;
   if (!files.back && files.front && files.front.result && files.front.result.pages[1]) { backPage = files.front.result.pages[1]; backFromFront = true; }
   const sides = [["表", frontPage], ["裏", backPage]].filter(([, p]) => p);
-  // プレビュー用：面 → どのファイルの何ページ目か
+  // 面 → どのファイルの何ページ目か
   const sideSrc = { 表: ["front", 0], 裏: backFromFront ? ["front", 1] : ["back", 0] };
+  const frontArt = usePngUrl(frontPage && frontPage.art), backArt = usePngUrl(backPage && backPage.art);
+  const arts = {};
+  if (frontPage && frontArt) arts["表"] = { url: frontArt, w: frontPage.artW, h: frontPage.artH };
+  if (backPage && backArt) arts["裏"] = { url: backArt, w: backPage.artW, h: backPage.artH };
+  const loading = !!((files.front && files.front.loading) || (files.back && files.back.loading));
+  return { files, onFile, clearFile, setOverride, sides, sideSrc, backFromFront, arts, loading };
+}
+
+// 左の入力欄：入稿PDF（絵柄）の取り込みと仕上がり位置の確認
+function InkSourceCard({ ink, bleed }) {
+  const { files, onFile, clearFile, setOverride, sides, sideSrc, backFromFront, loading } = ink;
+  return (
+    <Card>
+      <SLabel c="入稿PDF（絵柄）" />
+      <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8, marginBottom: 8 }}>
+        <InkDrop label="表面" slot={files.front && { ...files.front, note: files.front.result ? `${files.front.result.nPages}p` : "" }} onFile={onFile("front")} onClear={() => clearFile("front")} />
+        <InkDrop label="裏面（両面のとき）" slot={files.back || (backFromFront ? { name: "表面PDFの2ページ目", note: "" } : null)} onFile={onFile("back")} onClear={files.back ? () => clearFile("back") : null} />
+      </div>
+      {["front", "back"].map(k => files[k] && files[k].error && <div key={k} style={{ fontSize: 12, color: "#DC2626", marginBottom: 6 }}>⚠ {k === "front" ? "表面" : "裏面"}：{files[k].error}</div>)}
+      {loading && <div style={{ fontSize: 11, color: "#64748B", marginBottom: 6 }}>解析中…（初回は解析エンジンの読み込みに数秒かかります）</div>}
+      {sides.length === 0 && !loading && <div style={{ fontSize: 11, color: "#94A3B8", lineHeight: 1.6 }}>1丁分のPDFを入れると、面付けプレビューに絵柄が入り、インキ試算にも使われます。PDFはこのパソコンの中だけで処理します。</div>}
+      <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+        {sides.map(([side, p]) => (
+          <InkPagePreview key={side} side={side} page={p} bleed={bleed}
+            onMove={rect => setOverride(sideSrc[side][0], sideSrc[side][1], rect)}
+            onReset={() => setOverride(sideSrc[side][0], sideSrc[side][1], null)} />
+        ))}
+      </div>
+    </Card>
+  );
+}
+
+// 絵柄の回転：絵柄とコマの縦横が違うときだけ90°回す（dir: "cw" 右回り / "ccw" 左回り）
+function artRotation(artW, artH, cellW, cellH, dir) {
+  if (Math.abs(artW - artH) < 0.5 || Math.abs(cellW - cellH) < 0.5) return 0;
+  return (artW > artH) === (cellW > cellH) ? 0 : (dir === "ccw" ? -90 : 90);
+}
+
+function InkPanel({ ink, designW, designH, bleed, faces, copies, paperW, paperH, onApplySize }) {
+  const { sides } = ink;
+  const [spareMode, setSpareMode] = useState("pct");
+  const [spareVal, setSpareVal] = useState(5);
+  const [coef, setCoef] = useState(() => lsGet("meiwa-ink-coef", {}));
+  const [loss, setLoss] = useState(() => lsGet("meiwa-ink-loss", INK_LOSS_DEFAULT));
+  const [showCmyk, setShowCmyk] = useState(false);
+  const [solo, setSolo] = useState(false);        // 特色1色として計算（データの色に関係なく濃さで計算）
+  const [soloName, setSoloName] = useState("特色");
+  useEffect(() => lsSet("meiwa-ink-coef", coef), [coef]);
+  useEffect(() => lsSet("meiwa-ink-loss", loss), [loss]);
 
   // 枚数
   const need = faces > 0 ? Math.ceil(copies / faces) : 0;
@@ -864,7 +934,7 @@ function InkPanel({ designW, designH, bleed, faces, copies, paperW, paperH, onAp
   const th = { textAlign: "right", color: "#94A3B8", fontWeight: 400, padding: "0 0 6px 8px", borderBottom: "1px solid #F1F5F9", whiteSpace: "nowrap" };
   const td = { textAlign: "right", padding: "6px 0 6px 8px", borderBottom: "1px solid #F8FAFC", whiteSpace: "nowrap" };
   const numIn = (val, on, step = 0.1, w = 64) => <input type="number" min={0} step={step} value={val} onChange={e => on(Math.max(0, Number(e.target.value)))} className="imp-input" style={{ width: w, padding: "3px 6px", fontSize: 12, textAlign: "right" }} />;
-  const loading = (files.front && files.front.loading) || (files.back && files.back.loading);
+  const loading = ink.loading;
 
   const renderRow = (r, dim) => (
     <tr key={r.name} style={{ color: dim ? "#64748B" : "#1E293B" }}>
@@ -888,20 +958,7 @@ function InkPanel({ designW, designH, bleed, faces, copies, paperW, paperH, onAp
         数字は目安です。係数（ベタ100%で1㎡あたり何gのインキが乗るか）は仮の初期値なので、実績と比べて直していく前提です。PDFはこのパソコンの中だけで処理し、外部には送信しません。
       </div>
 
-      <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8, marginBottom: 10 }}>
-        <InkDrop label="表面PDF" slot={files.front && { ...files.front, note: files.front.result ? `${files.front.result.nPages}ページ` : "" }} onFile={onFile("front")} onClear={() => setFiles(f => ({ ...f, front: null }))} />
-        <InkDrop label="裏面PDF（両面のとき）" slot={files.back || (backFromFront ? { name: "表面PDFの2ページ目を使用", note: "" } : null)} onFile={onFile("back")} onClear={files.back ? () => setFiles(f => ({ ...f, back: null })) : null} />
-      </div>
-      {sides.length > 0 && (
-        <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8, marginBottom: 10 }}>
-          {sides.map(([side, p]) => (
-            <InkPagePreview key={side} side={side} page={p} bleed={bleed}
-              onMove={rect => setOverride(sideSrc[side][0], sideSrc[side][1], rect)}
-              onReset={() => setOverride(sideSrc[side][0], sideSrc[side][1], null)} />
-          ))}
-        </div>
-      )}
-      {["front", "back"].map(k => files[k] && files[k].error && <div key={k} style={{ fontSize: 12, color: "#DC2626", marginBottom: 6 }}>⚠ {k === "front" ? "表面" : "裏面"}：{files[k].error}</div>)}
+      {sides.length === 0 && <div style={{ fontSize: 12, color: "#64748B", background: "#F8FAFC", borderRadius: 6, padding: "8px 10px", marginBottom: 10 }}>左の「入稿PDF（絵柄）」にPDFを入れると計算します。</div>}
 
       <div style={{ display: "flex", flexWrap: "wrap", alignItems: "flex-end", gap: 14, marginBottom: 10 }}>
         <div>
@@ -987,6 +1044,138 @@ function InkPanel({ designW, designH, bleed, faces, copies, paperW, paperH, onAp
 const rbStyleInk = active => ({ display: "inline-flex", alignItems: "center", cursor: "pointer", fontSize: 12, padding: "3px 10px", background: active ? "#EFF6FF" : "#F8FAFC", color: active ? "#1D4ED8" : "#64748B", border: `1.5px solid ${active ? "#93C5FD" : "#E2E8F0"}`, borderRadius: 6, userSelect: "none", fontWeight: active ? 600 : 400 });
 
 
+
+// ── 面付け後の版画像（分版）と版量 ─────────────
+// 1丁の色別の版（Workerで150dpiに分版済み）を、面付けの位置どおりに紙1枚分へ並べる。
+// 版量 ＝ 版画像の濃さの平均（EQUIOSの版量と同じ考え方）。
+const SHEET_SRC_DPI = 150;
+function composeSheet({ page, cells, cellW, cellH, paperW, paperH, dpi, artDir }) {
+  const k = dpi / 25.4;
+  const W = Math.max(1, Math.round(paperW * k)), H = Math.max(1, Math.round(paperH * k));
+  const sw = page.sepW, sh = page.sepH;
+  const rot = artRotation(page.artW, page.artH, cellW, cellH, artDir);
+  const out = {};
+  Object.entries(page.seps).forEach(([name, src]) => {
+    const dst = new Uint8Array(W * H);
+    cells.forEach(c => {
+      const x0 = Math.round(c.x * k), y0 = Math.round(c.y * k);
+      const dw = Math.round((c.x + cellW) * k) - x0, dh = Math.round((c.y + cellH) * k) - y0;
+      for (let v = 0; v < dh; v++) {
+        const y = y0 + v; if (y < 0 || y >= H) continue;
+        const fv = (v + 0.5) / dh;
+        for (let u = 0; u < dw; u++) {
+          const x = x0 + u; if (x < 0 || x >= W) continue;
+          const fu = (u + 0.5) / dw;
+          // 右回り：元画像の左上 → コマの右上 ／ 左回り：元画像の左上 → コマの左下
+          const fx = rot === 90 ? fv : rot === -90 ? 1 - fv : fu;
+          const fy = rot === 90 ? 1 - fu : rot === -90 ? fu : fv;
+          const sx = Math.min(sw - 1, Math.floor(fx * sw)), sy = Math.min(sh - 1, Math.floor(fy * sh));
+          dst[y * W + x] = src[sy * sw + sx];
+        }
+      }
+    });
+    out[name] = dst;
+  });
+  return { W, H, plates: out };
+}
+function plateCoverage(arr) { let s = 0; for (let i = 0; i < arr.length; i++) s += arr[i]; return s / (arr.length * 255); }
+// 版を画像にする：色版は白地にインキの濃さを黒で（刷版のイメージ）／合成はCMYKを簡易的にRGBへ
+function plateToCanvas(W, H, fill) {
+  const cv = document.createElement("canvas"); cv.width = W; cv.height = H;
+  const ctx = cv.getContext("2d"); const img = ctx.createImageData(W, H); fill(img.data); ctx.putImageData(img, 0, 0); return cv;
+}
+function sepCanvas(W, H, arr) {
+  return plateToCanvas(W, H, d => { for (let i = 0, j = 0; i < arr.length; i++, j += 4) { const g = 255 - arr[i]; d[j] = d[j + 1] = d[j + 2] = g; d[j + 3] = 255; } });
+}
+function compositeCanvas(W, H, plates) {
+  const z = new Uint8Array(W * H), C = plates.C || z, M = plates.M || z, Y = plates.Y || z, K = plates.K || z;
+  return plateToCanvas(W, H, d => {
+    for (let i = 0, j = 0; i < C.length; i++, j += 4) {
+      const kk = 1 - K[i] / 255;
+      d[j] = (255 - C[i]) * kk; d[j + 1] = (255 - M[i]) * kk; d[j + 2] = (255 - Y[i]) * kk; d[j + 3] = 255;
+    }
+  });
+}
+function downloadCanvas(cv, name) {
+  cv.toBlob(b => {
+    const a = document.createElement("a"); a.download = name; a.href = URL.createObjectURL(b);
+    document.body.appendChild(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(a.href), 10000);
+  }, "image/png");
+}
+
+function SheetPlates({ page, side, cells, cellW, cellH, paperW, paperH, artDir }) {
+  const PREVIEW_DPI = 60;
+  const [plate, setPlate] = useState(() => lsGet("meiwa-plate-size", { w: 0, h: 0 }));
+  useEffect(() => lsSet("meiwa-plate-size", plate), [plate]);
+  const [busy, setBusy] = useState(false);
+  const sheet = useMemo(() => (page && cells.length ? composeSheet({ page, cells, cellW, cellH, paperW, paperH, dpi: PREVIEW_DPI, artDir }) : null),
+    [page, cells, cellW, cellH, paperW, paperH, artDir]);
+  const names = sheet ? Object.keys(sheet.plates) : [];
+  const covs = useMemo(() => { const o = {}; names.forEach(n => { o[n] = plateCoverage(sheet.plates[n]); }); return o; }, [sheet]);
+  const urls = useMemo(() => {
+    if (!sheet) return null;
+    const o = { _: compositeCanvas(sheet.W, sheet.H, sheet.plates).toDataURL() };
+    names.forEach(n => { o[n] = sepCanvas(sheet.W, sheet.H, sheet.plates[n]).toDataURL(); });
+    return o;
+  }, [sheet]);
+  if (!sheet) return null;
+  const plateRatio = plate.w > 0 && plate.h > 0 ? (paperW * paperH) / (plate.w * plate.h) : 0;
+  const label = n => ({ C: "C", M: "M", Y: "Y", K: "K" }[n] || n);
+  const save = (which) => {
+    setBusy(true);
+    setTimeout(() => {
+      const full = composeSheet({ page, cells, cellW, cellH, paperW, paperH, dpi: SHEET_SRC_DPI, artDir });
+      const list = which === "_all" ? ["_", ...Object.keys(full.plates)] : [which];
+      list.forEach((n, i) => setTimeout(() => {
+        const cv = n === "_" ? compositeCanvas(full.W, full.H, full.plates) : sepCanvas(full.W, full.H, full.plates[n]);
+        // ファイル名は環境によって日本語が落ちることがあるので英数字にする（特色名の記号は _ に）
+        const safe = n === "_" ? "composite" : n.replace(/[^A-Za-z0-9-]+/g, "_");
+        downloadCanvas(cv, `plate_${side === "裏" ? "back" : "front"}_${safe}.png`);
+        if (i === list.length - 1) setBusy(false);
+      }, i * 400));
+    }, 30);
+  };
+  const thumb = { width: "100%", display: "block", border: "1px solid #CBD5E1", background: "#fff" };
+  const btn = { fontSize: 10, padding: "2px 6px", border: "1px solid #CBD5E1", borderRadius: 4, background: "#fff", color: "#475569", cursor: "pointer" };
+  return (
+    <Card>
+      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 8, marginBottom: 8 }}>
+        <SLabel c={`面付け後の版（${side}面）`} />
+        <div style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 11, color: "#64748B" }}>
+          版サイズ（任意）
+          <input type="number" min={0} value={plate.w || ""} placeholder="幅" onChange={e => setPlate(p => ({ ...p, w: Math.max(0, Number(e.target.value)) }))} className="imp-input" style={{ width: 70, padding: "3px 6px", fontSize: 12 }} />×
+          <input type="number" min={0} value={plate.h || ""} placeholder="高さ" onChange={e => setPlate(p => ({ ...p, h: Math.max(0, Number(e.target.value)) }))} className="imp-input" style={{ width: 70, padding: "3px 6px", fontSize: 12 }} />mm
+          <button style={{ ...btn, fontSize: 11, padding: "4px 10px", fontWeight: 600 }} disabled={busy} onClick={() => save("_all")}>{busy ? "作成中…" : "⬇ 全部PNG（150dpi）"}</button>
+        </div>
+      </div>
+      <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(180px, 1fr))", gap: 10 }}>
+        <div>
+          <img src={urls._} style={thumb} alt="" />
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginTop: 4 }}>
+            <span style={{ fontSize: 12, fontWeight: 600 }}>合成（CMYK）</span>
+            <button style={btn} onClick={() => save("_")}>PNG</button>
+          </div>
+        </div>
+        {names.map(n => (
+          <div key={n}>
+            <img src={urls[n]} style={thumb} alt="" />
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginTop: 4, gap: 4 }}>
+              <span style={{ fontSize: 12, fontWeight: 600 }}>{label(n)}　<span style={{ color: "#1D4ED8" }}>{(covs[n] * 100).toFixed(1)}%</span>
+                {plateRatio > 0 && <span style={{ fontSize: 10, color: "#64748B", fontWeight: 400 }}>　版 {(covs[n] * plateRatio * 100).toFixed(1)}%</span>}
+              </span>
+              <button style={btn} onClick={() => save(n)}>PNG</button>
+            </div>
+          </div>
+        ))}
+      </div>
+      <div style={{ fontSize: 10, color: "#94A3B8", marginTop: 8, lineHeight: 1.7 }}>
+        版量 ＝ 紙1枚（{paperW}×{paperH}mm）の版画像の平均の濃さ。{plateRatio > 0 ? `「版」は版サイズ ${plate.w}×${plate.h}mm に対する値（EQUIOSの版量と比べるときはこちら）。` : "版サイズを入れると、版全体に対する値も出ます（EQUIOSの版量と比べるとき用）。"}
+        カラーバー・トンボは含みません。ノセは考慮せずヌキとして計算。合成の色は簡易表示です（特色は各版で確認）。
+      </div>
+    </Card>
+  );
+}
+
 // ── メインアプリ ──────────────────────────
 function App() {
   // 紙サイズ
@@ -1022,6 +1211,12 @@ function App() {
   const [offsetMode, setOffsetMode]   = useState("auto");
   const [offsetXmm, setOffsetXmm]     = useState(0);
   const [offsetYmm, setOffsetYmm]     = useState(0);
+  // 入稿PDF（絵柄）：面付けプレビューとインキ試算で共有
+  const ink = useInkPdf({ bleed, designW, designH });
+  const [artSide, setArtSide] = useState("表");   // プレビューに出す面
+  const [artDir, setArtDir]   = useState("cw");   // 横置き時の絵柄の回し方 cw:右回り ccw:左回り
+  const [showArt, setShowArt] = useState(true);
+  const art = ink.arts[artSide] || ink.arts["表"] || null;
   const svgRef = useRef(null);
 
   // ── 複数絵柄モード用 ──
@@ -1092,6 +1287,18 @@ function App() {
     return { offX,offY,spareW,spareH, leftMm:Math.round(offX*10)/10, rightMm:Math.round((spareW-offX)*10)/10, topMm:Math.round(offY*10)/10, bottomMm:Math.round((spareH-offY)*10)/10 };
   }, [manualBase,clampedCols,clampedRows,result,activeColGutters,activeRowGutters,offsetMode,offsetXmm,offsetYmm,centerLayout]);
 
+  // 面付け後の版画像用：紙の左上からのコマ位置（mm、ドブ込みのコマ）
+  const sheetCells = useMemo(() => {
+    if (!manualBase || !spareCalc || clampedCols === 0 || clampedRows === 0) return [];
+    const out = []; let y = kuwaeJiri + spareCalc.offY;
+    for (let r = 0; r < clampedRows; r++) {
+      let x = marginLR + spareCalc.offX;
+      for (let c = 0; c < clampedCols; c++) { out.push({ x, y }); x += manualBase.effW + (activeColGutters[c] || 0); }
+      y += manualBase.effH + (activeRowGutters[r] || 0);
+    }
+    return out;
+  }, [manualBase, spareCalc, clampedCols, clampedRows, kuwaeJiri, marginLR, activeColGutters, activeRowGutters]);
+
   // 複数絵柄計算
   const multiLayout = useMemo(() =>
     impositionMode==="multi" ? calcMultiLayout(multiItems,paperW,paperH,kuwae,kuwaeJiri,marginLR,gutterH,gutterV,zoneGap) : null,
@@ -1100,6 +1307,11 @@ function App() {
 
   // エクスポート（単品）
   const exportImage = (format) => {
+    const useArt = showArt && art;
+    if (useArt) { const im = new Image(); im.onload = () => exportImageDraw(format, im); im.onerror = () => exportImageDraw(format, null); im.src = art.url; }
+    else exportImageDraw(format, null);
+  };
+  const exportImageDraw = (format, artImg) => {
     const SW=300,PW=600,PH=260,W=SW+PW+20,H=PH+140;
     const canvas=document.createElement("canvas");
     canvas.width=W*2; canvas.height=H*2;
@@ -1134,8 +1346,15 @@ function App() {
       if(spW-offX>0.5)ctx.fillRect(startX+totalW2,startY,spW-offX,totalH2);
       for(let r=0;r<clampedRows;r++)for(let c=0;c<clampedCols;c++){
         const cx=startX+c*(iw+gH),cy=startY+r*(ih+gV);
-        ctx.fillStyle="#E8ECF0";ctx.fillRect(cx+bp,cy+bp,iw-bp*2,ih-bp*2);
-        ctx.strokeStyle="#64748B";ctx.lineWidth=0.8;ctx.strokeRect(cx+bp,cy+bp,iw-bp*2,ih-bp*2);
+        if(artImg){
+          const rot=artRotation(art.w,art.h,iw,ih,artDir);
+          ctx.save();ctx.translate(cx+iw/2,cy+ih/2);ctx.rotate(rot*Math.PI/180);
+          const w=rot?ih:iw,h=rot?iw:ih;ctx.drawImage(artImg,-w/2,-h/2,w,h);ctx.restore();
+          ctx.strokeStyle="#2563EB";ctx.lineWidth=0.6;ctx.strokeRect(cx+bp,cy+bp,iw-bp*2,ih-bp*2);
+        } else {
+          ctx.fillStyle="#E8ECF0";ctx.fillRect(cx+bp,cy+bp,iw-bp*2,ih-bp*2);
+          ctx.strokeStyle="#64748B";ctx.lineWidth=0.8;ctx.strokeRect(cx+bp,cy+bp,iw-bp*2,ih-bp*2);
+        }
       }
     }
     ctx.fillStyle="#475569";ctx.font="bold 10px sans-serif";ctx.fillText("■ レイアウトプレビュー",SW+14,58);
@@ -1193,6 +1412,9 @@ function App() {
               </label>
             </Card>
           )}
+
+          {/* 単品モード：入稿PDF（絵柄） */}
+          {impositionMode==="single" && <InkSourceCard ink={ink} bleed={bleed}/>}
 
           {/* 紙サイズ */}
           <Card>
@@ -1451,6 +1673,22 @@ function App() {
                       ))}
                     </div>
                   </div>
+                  {art&&(
+                    <div style={{marginBottom:8,padding:"6px 10px",background:"#EFF6FF",borderRadius:6,border:"1px solid #BFDBFE",display:"flex",flexWrap:"wrap",alignItems:"center",gap:8}}>
+                      <label style={{display:"flex",alignItems:"center",gap:5,fontSize:12,color:"#1E3A8A",cursor:"pointer",fontWeight:600}}>
+                        <input type="checkbox" checked={showArt} onChange={e=>setShowArt(e.target.checked)} style={{width:14,height:14}}/>絵柄を表示
+                      </label>
+                      {showArt&&ink.arts["裏"]&&<>
+                        <span style={{fontSize:11,color:"#64748B",marginLeft:6}}>面</span>
+                        {["表","裏"].map(sd=><label key={sd} style={rbStyle((ink.arts[artSide]?artSide:"表")===sd)} onClick={()=>setArtSide(sd)}>{sd}</label>)}
+                      </>}
+                      {showArt&&<>
+                        <span style={{fontSize:11,color:"#64748B",marginLeft:6}}>横置きの回転</span>
+                        <label style={rbStyle(artDir==="cw")} onClick={()=>setArtDir("cw")}>↻ 右回り</label>
+                        <label style={rbStyle(artDir==="ccw")} onClick={()=>setArtDir("ccw")}>↺ 左回り</label>
+                      </>}
+                    </div>
+                  )}
                   <div style={{marginBottom:10,padding:"8px 10px",background:"#F8FAFC",borderRadius:6,border:"1px solid #E2E8F0"}}>
                     <div style={{display:"flex",alignItems:"center",gap:8,marginBottom:offsetMode==="manual"?10:0}}>
                       <span style={{fontSize:11,color:"#64748B",fontWeight:500}}>空き調整</span>
@@ -1475,8 +1713,11 @@ function App() {
                       {effectiveGrain==="tate"?"タテ目":"ヨコ目"}
                     </span>
                   </div>
-                  <LayoutPreview paperW={paperW} paperH={paperH} result={result} rotated={manualRotated} bleed={bleed} kuwae={kuwae} kuwaeJiri={kuwaeJiri} marginLR={marginLR} gutterH={gutterH} gutterV={gutterV} centerLayout={centerLayout} manualCols={clampedCols} manualRows={clampedRows} showWarning={manualBase&&(manualCols>manualBase.cols||manualRows>manualBase.rows)} maxCols={manualBase?manualBase.cols:0} maxRows={manualBase?manualBase.rows:0} svgRef={svgRef} spareCalc={spareCalc} colGutters={activeColGutters} rowGutters={activeRowGutters} grain={effectiveGrain}/>
+                  <LayoutPreview paperW={paperW} paperH={paperH} result={result} rotated={manualRotated} bleed={bleed} kuwae={kuwae} kuwaeJiri={kuwaeJiri} marginLR={marginLR} gutterH={gutterH} gutterV={gutterV} centerLayout={centerLayout} manualCols={clampedCols} manualRows={clampedRows} showWarning={manualBase&&(manualCols>manualBase.cols||manualRows>manualBase.rows)} maxCols={manualBase?manualBase.cols:0} maxRows={manualBase?manualBase.rows:0} svgRef={svgRef} spareCalc={spareCalc} colGutters={activeColGutters} rowGutters={activeRowGutters} grain={effectiveGrain} art={showArt?art:null} artDir={artDir}/>
                 </Card>
+
+                {(() => { const sd = ink.arts[artSide] ? artSide : "表"; const pg = (ink.sides.find(([x]) => x === sd) || [])[1];
+                  return pg && pg.seps && manualBase ? <SheetPlates page={pg} side={sd} cells={sheetCells} cellW={manualBase.effW} cellH={manualBase.effH} paperW={paperW} paperH={paperH} artDir={artDir}/> : null; })()}
 
                 <Card>
                   <SLabel c="自動計算（最大面数）比較"/>
@@ -1494,7 +1735,7 @@ function App() {
                   </table>
                 </Card>
 
-                <InkPanel designW={designW} designH={designH} bleed={bleed} faces={manualCount} copies={copies} paperW={paperW} paperH={paperH}
+                <InkPanel ink={ink} designW={designW} designH={designH} bleed={bleed} faces={manualCount} copies={copies} paperW={paperW} paperH={paperH}
                   onApplySize={(w,h)=>{ setDesignW(w); setDesignH(h); }}/>
               </>
             ) : (
