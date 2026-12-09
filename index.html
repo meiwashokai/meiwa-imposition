@@ -69,6 +69,24 @@ const PAPER_STOCKS = [
   ]},
 ];
 
+// ── 印刷機（通せる紙の大きさと厚紙の上限）。社内の印刷機スペック管理表から、機種名・寸法・坪量だけ写す ──
+// 紙は長辺をクワエ側（用紙幅）にして通す。w＝用紙幅（長辺）、h＝用紙高（短辺）
+// maxG：厚紙上限（g）、limitG：厚紙限界（g、上限を超えて限界までは「要相談」）
+const PRESSES = [
+  { name: "GL-837PA", maxW: 940,  maxH: 640, minW: 420, minH: 350, maxG: 260 },
+  { name: "GL-640",   maxW: 1020, maxH: 720, minW: 520, minH: 360, maxG: 550 },
+  { name: "LA-537",   maxW: 940,  maxH: 640, minW: 420, minH: 297, maxG: 260 },
+  { name: "GL-629",   maxW: 700,  maxH: 500, minW: 364, minH: 257, maxG: 500 },
+  { name: "GL-544",   maxW: 1120, maxH: 820, minW: 620, minH: 460, maxG: 550 },
+  { name: "GL-640A",  maxW: 1050, maxH: 750, minW: 520, minH: 360, maxG: 350, limitG: 600 },
+];
+
+// 断裁後の紙（pw×ph、横長）と坪量 g を通せる印刷機。ask＝厚紙上限を超え限界以内（要相談）
+function pressesFor(pw, ph, g) {
+  return PRESSES.filter(p => pw <= p.maxW && ph <= p.maxH && pw >= p.minW && ph >= p.minH && g <= (p.limitG ?? p.maxG))
+    .map(p => ({ name: p.name, ask: g > p.maxG }));
+}
+
 const ZONE_COLORS = [
   { fill: "#BFDBFE", stroke: "#2563EB" },
   { fill: "#BBF7D0", stroke: "#16A34A" },
@@ -1199,8 +1217,10 @@ function SheetPlates({ page, side, cells, cellW, cellH, paperW, paperH, artDir }
 // ── 用紙の候補：今の面付け（面数・並べ方・余白）がそのまま入る紙を探す ──
 // sizes は「横×縦」（後ろの数字の向きに紙目）。断裁は CUTS を全部試す（App の断裁と同じ丸め方）
 // need：製品の紙目の条件 "long"＝製品の長辺に紙目 / "short"＝短辺に紙目 / "any"＝指定なし
-function calcPaperCandidates({ sizes, unit, cols, rows, cellW, cellH, colGutters, rowGutters, kuwae, kuwaeJiri, marginLR, prodHoriz, prodVert, need, sheets }) {
-  if (!sizes || cols <= 0 || rows <= 0) return [];
+// 戻り値：{ list：候補（小さい順）, dropped：入るが、どの印刷機にも通せないので外した件数 }
+function calcPaperCandidates({ sizes, unit, g, cols, rows, cellW, cellH, colGutters, rowGutters, kuwae, kuwaeJiri, marginLR, prodHoriz, prodVert, need, sheets }) {
+  if (!sizes || cols <= 0 || rows <= 0) return { list: [], dropped: 0 };
+  let dropped = 0;
   const k = unit === "cm" ? 10 : 1;
   const totalW = cols * cellW + colGutters.reduce((a, b) => a + b, 0);
   const totalH = rows * cellH + rowGutters.reduce((a, b) => a + b, 0);
@@ -1219,12 +1239,14 @@ function calcPaperCandidates({ sizes, unit, cols, rows, cellW, cellH, colGutters
       if (totalW > pw - 2 * marginLR + 1e-6 || totalH > ph - kuwae - kuwaeJiri + 1e-6) return;
       const prodGrain = longHoriz === null ? "any" : (grainHoriz === longHoriz ? "long" : "short");
       if (need !== "any" && prodGrain !== "any" && prodGrain !== need) return;
+      const presses = pressesFor(pw, ph, g);
+      if (presses.length === 0) { dropped++; return; }
       const pieces = cut.cols * cut.rows;
-      out.push({ a, b, W, H, grainAlongLong, cutIdx, cut, pw, ph, grainHoriz, prodGrain, area: pw * ph, pieces, fullSheets: Math.ceil(sheets / pieces) });
+      out.push({ a, b, W, H, grainAlongLong, cutIdx, cut, pw, ph, grainHoriz, prodGrain, presses, area: pw * ph, pieces, fullSheets: Math.ceil(sheets / pieces) });
     });
   });
   out.sort((x, y) => x.area - y.area || x.pieces - y.pieces);
-  return out;
+  return { list: out, dropped };
 }
 
 const GRAIN_NAME = { long: "長辺に沿う", short: "短辺に沿う", any: "どちらでも" };
@@ -1235,7 +1257,7 @@ function PaperCandidates({ layout, current, onApply }) {
   const [need, setNeed] = useState("any"); // 製品の紙目
   const stock = PAPER_STOCKS[kindIdx];
   const w = stock.weights.find(x => String(x.g) === g);
-  const list = useMemo(() => w ? calcPaperCandidates({ ...layout, sizes: w.sizes, unit: stock.unit, need }) : [],
+  const { list, dropped } = useMemo(() => w ? calcPaperCandidates({ ...layout, sizes: w.sizes, unit: stock.unit, g: w.g, need }) : { list: [], dropped: 0 },
     [w, stock, need, layout]);
   const maxArea = list.length ? list[list.length - 1].area : 0;
   const longHoriz = layout.prodHoriz > layout.prodVert ? true : layout.prodHoriz < layout.prodVert ? false : null;
@@ -1282,7 +1304,9 @@ function PaperCandidates({ layout, current, onApply }) {
       {!w ? (
         <div style={{ fontSize: 12, color: "#94A3B8", padding: "10px 0" }}>坪量を選ぶと候補が出ます</div>
       ) : list.length === 0 ? (
-        <div style={{ fontSize: 12, color: "#B91C1C", padding: "10px 0" }}>この坪量には、今の面付けが入る紙がありません</div>
+        <div style={{ fontSize: 12, color: "#B91C1C", padding: "10px 0" }}>
+          {dropped > 0 ? `この坪量には、今の面付けが入り、印刷機に通せる紙がありません（入るが印刷機に合わない紙 ${dropped} 件）` : "この坪量には、今の面付けが入る紙がありません"}
+        </div>
       ) : (
         <>
           <div style={{ maxHeight: 340, overflowY: "auto" }}>
@@ -1294,6 +1318,7 @@ function PaperCandidates({ layout, current, onApply }) {
                 <th style={th}>製品の紙目</th>
                 <th style={th}>全判の枚数</th>
                 <th style={th}>面積（最大比）</th>
+                <th style={{ ...th, textAlign: "left" }}>通せる印刷機</th>
               </tr></thead>
               <tbody>
                 {list.map((r, i) => {
@@ -1312,6 +1337,9 @@ function PaperCandidates({ layout, current, onApply }) {
                         {i === list.length - 1 && list.length > 1 && tag("いちばん大きい", "#F1F5F9", "#475569")}
                         {isCur && tag("今の紙", "#DBEAFE", "#1D4ED8")}
                       </td>
+                      <td style={{ ...td, textAlign: "left", fontSize: 11, color: "#64748B", whiteSpace: "normal" }}>
+                        {r.presses.map((p, j) => <span key={p.name}>{j > 0 && "・"}{p.name}{p.ask && <span style={{ color: "#B45309" }}>（要相談）</span>}</span>)}
+                      </td>
                     </tr>
                   );
                 })}
@@ -1319,8 +1347,8 @@ function PaperCandidates({ layout, current, onApply }) {
             </table>
           </div>
           <div style={{ fontSize: 10, color: "#94A3B8", marginTop: 6, lineHeight: 1.6 }}>
-            候補 {list.length} 件。断裁後の紙1枚に {layout.cols * layout.rows} 面、必要用紙 {layout.sheets.toLocaleString()} 枚（予備なし）から全判の枚数を出しています。
-            印刷機に通せる大きさの制限はまだ入っていません。紙の在庫・銘柄は紙の表で確かめてください。
+            候補 {list.length} 件{dropped > 0 && `（入るが、どの印刷機にも通せない紙 ${dropped} 件は外しました）`}。断裁後の紙1枚に {layout.cols * layout.rows} 面、必要用紙 {layout.sheets.toLocaleString()} 枚（予備なし）から全判の枚数を出しています。
+            印刷機は、断裁後の紙の大きさ（長辺＝用紙幅）と坪量（厚紙の上限）だけで判定しています。要相談＝厚紙の上限を超え、限界以内。紙の在庫・銘柄は紙の表で確かめてください。
           </div>
         </>
       )}

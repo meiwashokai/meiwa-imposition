@@ -81,7 +81,10 @@ CLAUDE.md                     ← このファイル
 - 今はカードBだけ（紙の表 2024.1 版から寸法だけ写した）。コートボールを今後追加予定
 - **値段・銘柄・在庫区分は入れない**（公開ページのため）。画面に「差益」「見積用」などの言葉も出さない
 - 行を押すと、紙サイズを「カスタム（短辺×長辺）」＋紙目＋断裁に切り替える（`applyCandidate`）
-- 未対応：印刷機に通せる紙の大きさの制限（印刷機のスペック表を待っている）
+- 印刷機 `PRESSES`（6台）：社内kintoneの印刷機スペック管理表（アプリ123）から**機種名・用紙の最大/最小・厚紙上限g・厚紙限界gだけ**写した（2026-12-09）。備考・回転数などは公開ページに載せない。機械が変わったらここを直す
+  - 判定：断裁後の紙の長辺＝用紙幅、短辺＝用紙高で、最大・最小の範囲内、かつ坪量≦厚紙上限。上限を超え限界以内は「要相談」。どの機械にも通せない紙は候補から外す（件数を表示）
+  - 機械の選定（絞り込み）はしない（たけし：目的は紙の選択肢を見ること）。表に「通せる印刷機」を参考に出すだけ
+  - 見ていないもの：紙厚mm、最大印字高、クワエ（機械ごとの50/55mm）、センター不可サイズ
 
 ### 入稿PDF（絵柄）　※左の入力欄、製品サイズの下（`InkSourceCard`）
 - 1丁分のPDFを表面・裏面に入れる（ドラッグ＆ドロップ／クリック）。表面が2ページなら2ページ目を裏面として使う
@@ -198,6 +201,6 @@ PlaywrightでローカルHTTPサーバーから開き、CDNのURLをローカル
 | 面付け後の版画像 | `composeSheet` / `SheetPlates` |
 | 書き出し（PNG・JPEG・PDF。PDFは同じ関数内でjsPDFを読み込む） | App内 `exportImage` / `exportImageDraw` |
 | 紙上のコマ位置（mm） | App内 `sheetCells` |
-| 用紙の候補（計算・表示・紙の一覧） | `calcPaperCandidates` / `PaperCandidates` / `PAPER_STOCKS`、App内 `candLayout` / `applyCandidate` |
+| 用紙の候補（計算・表示・紙の一覧・印刷機） | `calcPaperCandidates` / `PaperCandidates` / `PAPER_STOCKS` / `PRESSES` / `pressesFor`、App内 `candLayout` / `applyCandidate` |
 
 localStorageのキー：`meiwa-ink-coef`（色名→係数）、`meiwa-ink-loss`（ロス）、`meiwa-plate-size`（版サイズ）
