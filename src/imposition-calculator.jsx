@@ -36,6 +36,26 @@ const CUTS = [
   { label: "１６切", cols: 4, rows: 4 },
 ];
 
+// ── 用紙の候補に使う紙の一覧 ──────────────────
+// 寸法は紙の表の書き方のまま「横×縦」。後ろの数字（縦）の向きに紙目が通る
+//   例：65×95＝タテ目（長辺に紙目）、95×65＝ヨコ目（短辺に紙目）
+// 板紙は cm で書く（unit:"cm"）。値段・銘柄・在庫区分は入れない（公開ページのため）
+const PAPER_STOCKS = [
+  { kind: "カードB", unit: "cm", weights: [
+    { g: 190, sizes: [[65,95],[80,110]] },
+    { g: 210, sizes: [[65,95],[80,110],[95,65]] },
+    { g: 230, sizes: [[55,80],[65,95],[80,110],[95,65]] },
+    { g: 260, sizes: [[55,80],[56,95],[65,80],[65,95],[80,110],[95,65]] },
+    { g: 270, sizes: [[65,95],[80,110],[95,65]] },
+    { g: 310, sizes: [[50,72],[50,81],[50,85],[50,90],[55,75],[55,80],[55,82],[55,89],[55,92],[56,65],[56,95],[60,71],[60,80],[60,90],[61,97],[65,80],[65,85],[65,95],[70,80],[72,88],[72,102],[80,55],[80,110],[89,126],[95,65],[102,72],[110,80]] },
+    { g: 350, sizes: [[50,72],[50,81],[50,90],[55,75],[55,80],[55,92],[56,65],[56,85],[56,95],[60,72],[60,80],[60,90],[61,97],[63,72],[65,80],[65,85],[65,95],[70,80],[72,83],[72,102],[80,55],[80,110],[95,65],[102,72]] },
+    { g: 400, sizes: [[50,72],[50,81],[55,75],[55,80],[55,92],[56,65],[56,66],[56,95],[60,72],[60,80],[61,97],[63,74],[65,80],[65,95],[68,83],[72,88],[72,102],[80,55],[80,110],[95,65]] },
+    { g: 450, sizes: [[55,80],[56,65],[56,95],[65,80],[65,95],[72,102],[80,55],[80,110],[95,65]] },
+    { g: 550, sizes: [[65,95],[80,110]] },
+    { g: 600, sizes: [[65,95],[80,110]] },
+  ]},
+];
+
 const ZONE_COLORS = [
   { fill: "#BFDBFE", stroke: "#2563EB" },
   { fill: "#BBF7D0", stroke: "#16A34A" },
@@ -1163,6 +1183,138 @@ function SheetPlates({ page, side, cells, cellW, cellH, paperW, paperH, artDir }
   );
 }
 
+// ── 用紙の候補：今の面付け（面数・並べ方・余白）がそのまま入る紙を探す ──
+// sizes は「横×縦」（後ろの数字の向きに紙目）。断裁は CUTS を全部試す（App の断裁と同じ丸め方）
+// need：製品の紙目の条件 "long"＝製品の長辺に紙目 / "short"＝短辺に紙目 / "any"＝指定なし
+function calcPaperCandidates({ sizes, unit, cols, rows, cellW, cellH, colGutters, rowGutters, kuwae, kuwaeJiri, marginLR, prodHoriz, prodVert, need, sheets }) {
+  if (!sizes || cols <= 0 || rows <= 0) return [];
+  const k = unit === "cm" ? 10 : 1;
+  const totalW = cols * cellW + colGutters.reduce((a, b) => a + b, 0);
+  const totalH = rows * cellH + rowGutters.reduce((a, b) => a + b, 0);
+  // 紙の上で製品の長辺が横向きか（正方形なら null＝紙目はどちらでも可）
+  const longHoriz = prodHoriz > prodVert ? true : prodHoriz < prodVert ? false : null;
+  const out = [];
+  sizes.forEach(([a, b]) => {
+    const W = a * k, H = b * k;
+    const full = Math.max(W, H), short = Math.min(W, H);
+    const grainAlongLong = H >= W;   // 縦（後ろの数字）が長辺ならタテ目
+    CUTS.forEach((cut, cutIdx) => {
+      const rw = Math.round(full / cut.cols), rh = Math.round(short / cut.rows);
+      const pw = Math.max(rw, rh), ph = Math.min(rw, rh);
+      const rotated = rw < rh;                       // 断裁で90度回った
+      const grainHoriz = grainAlongLong !== rotated; // 横長表示で紙目が横向き（＝表示上のタテ目）
+      if (totalW > pw - 2 * marginLR + 1e-6 || totalH > ph - kuwae - kuwaeJiri + 1e-6) return;
+      const prodGrain = longHoriz === null ? "any" : (grainHoriz === longHoriz ? "long" : "short");
+      if (need !== "any" && prodGrain !== "any" && prodGrain !== need) return;
+      const pieces = cut.cols * cut.rows;
+      out.push({ a, b, W, H, grainAlongLong, cutIdx, cut, pw, ph, grainHoriz, prodGrain, area: pw * ph, pieces, fullSheets: Math.ceil(sheets / pieces) });
+    });
+  });
+  out.sort((x, y) => x.area - y.area || x.pieces - y.pieces);
+  return out;
+}
+
+const GRAIN_NAME = { long: "長辺に沿う", short: "短辺に沿う", any: "どちらでも" };
+
+function PaperCandidates({ layout, current, onApply }) {
+  const [kindIdx, setKindIdx] = useState(0);
+  const [g, setG] = useState("");          // 坪量（未選択は ""）
+  const [need, setNeed] = useState("any"); // 製品の紙目
+  const stock = PAPER_STOCKS[kindIdx];
+  const w = stock.weights.find(x => String(x.g) === g);
+  const list = useMemo(() => w ? calcPaperCandidates({ ...layout, sizes: w.sizes, unit: stock.unit, need }) : [],
+    [w, stock, need, layout]);
+  const maxArea = list.length ? list[list.length - 1].area : 0;
+  const longHoriz = layout.prodHoriz > layout.prodVert ? true : layout.prodHoriz < layout.prodVert ? false : null;
+  const curGrain = longHoriz === null ? "any" : (current.grainHoriz === longHoriz ? "long" : "short");
+  const th = { textAlign: "right", color: "#94A3B8", fontWeight: 400, padding: "0 4px 6px", borderBottom: "1px solid #F1F5F9", whiteSpace: "nowrap", position: "sticky", top: 0, background: "#fff" };
+  const td = { textAlign: "right", padding: "6px 4px", borderBottom: "1px solid #F8FAFC", whiteSpace: "nowrap" };
+  const tag = (txt, bg, fg) => <span style={{ fontSize: 10, padding: "1px 6px", borderRadius: 4, background: bg, color: fg, marginLeft: 4, fontWeight: 600 }}>{txt}</span>;
+  const rb = active => ({ display: "inline-flex", alignItems: "center", cursor: "pointer", fontSize: 12, padding: "3px 10px", background: active ? "#EFF6FF" : "#F8FAFC", color: active ? "#1D4ED8" : "#64748B", border: `1.5px solid ${active ? "#93C5FD" : "#E2E8F0"}`, borderRadius: 6, userSelect: "none", fontWeight: active ? 600 : 400 });
+
+  return (
+    <Card>
+      <SLabel c="この面付けが入る用紙"/>
+      <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8, marginBottom: 8 }}>
+        <div><FLabel c="紙の種類"/>
+          <select className="imp-select" value={kindIdx} onChange={e => { setKindIdx(Number(e.target.value)); setG(""); }}>
+            {PAPER_STOCKS.map((s, i) => <option key={i} value={i}>{s.kind}</option>)}
+          </select></div>
+        <div><FLabel c="坪量"/>
+          <select className="imp-select" value={g} onChange={e => setG(e.target.value)}>
+            <option value="">選んでください</option>
+            {stock.weights.map(x => <option key={x.g} value={String(x.g)}>{x.g}g/㎡（{x.sizes.length}寸法）</option>)}
+          </select></div>
+      </div>
+      <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 6, marginBottom: 8 }}>
+        <span style={{ fontSize: 11, color: "#64748B", fontWeight: 500 }}>製品の紙目</span>
+        <label style={rb(need === "long")} onClick={() => setNeed("long")}>タテ目（長辺に沿う）</label>
+        <label style={rb(need === "short")} onClick={() => setNeed("short")}>ヨコ目（短辺に沿う）</label>
+        <label style={rb(need === "any")} onClick={() => setNeed("any")}>指定なし</label>
+      </div>
+      <div style={{ fontSize: 11, color: "#64748B", marginBottom: 8, lineHeight: 1.6 }}>
+        今の面付け（横{layout.cols}×縦{layout.rows}＝{layout.cols * layout.rows}面、絵柄の向き・余白・ドブ（余白）はそのまま）が入る紙を、断裁も含めて小さい順に並べます。行を押すと、その紙に切り替わります。
+        {longHoriz === null && <div style={{ color: "#94A3B8" }}>製品が正方形なので、紙目はどちらでも入る扱いです。</div>}
+      </div>
+      {need === "any" && longHoriz !== null && (
+        <div style={{ fontSize: 11, color: "#92400E", background: "#FFFBEB", border: "1px solid #FDE68A", borderRadius: 6, padding: "5px 8px", marginBottom: 8 }}>
+          製品の紙目が「指定なし」です。紙目が決まっている仕事は、上で選んでください。
+        </div>
+      )}
+      {need !== "any" && curGrain !== "any" && curGrain !== need && (
+        <div style={{ fontSize: 11, color: "#991B1B", background: "#FEF2F2", border: "1px solid #FECACA", borderRadius: 6, padding: "5px 8px", marginBottom: 8 }}>
+          今の紙（{current.paperW}×{current.paperH}mm）では、紙目が製品の{GRAIN_NAME[curGrain]}向きになります（指定は{GRAIN_NAME[need]}）。
+        </div>
+      )}
+      {!w ? (
+        <div style={{ fontSize: 12, color: "#94A3B8", padding: "10px 0" }}>坪量を選ぶと候補が出ます</div>
+      ) : list.length === 0 ? (
+        <div style={{ fontSize: 12, color: "#B91C1C", padding: "10px 0" }}>この坪量には、今の面付けが入る紙がありません</div>
+      ) : (
+        <>
+          <div style={{ maxHeight: 340, overflowY: "auto" }}>
+            <table style={{ width: "100%", fontSize: 12, borderCollapse: "collapse" }}>
+              <thead><tr>
+                <th style={{ ...th, textAlign: "left" }}>紙（全判・{stock.unit}）</th>
+                <th style={{ ...th, textAlign: "left" }}>断裁</th>
+                <th style={th}>断裁後（mm）</th>
+                <th style={th}>製品の紙目</th>
+                <th style={th}>全判の枚数</th>
+                <th style={th}>面積（最大比）</th>
+              </tr></thead>
+              <tbody>
+                {list.map((r, i) => {
+                  const isCur = r.pw === current.paperW && r.ph === current.paperH && r.grainHoriz === current.grainHoriz;
+                  return (
+                    <tr key={`${r.a}x${r.b}-${r.cutIdx}`} onClick={() => onApply(r)} title="この紙に切り替える"
+                      style={{ cursor: "pointer", background: isCur ? "#EFF6FF" : undefined }}>
+                      <td style={{ ...td, textAlign: "left" }}>{r.a}×{r.b}<span style={{ color: "#94A3B8", marginLeft: 4 }}>{r.grainAlongLong ? "タテ目" : "ヨコ目"}</span></td>
+                      <td style={{ ...td, textAlign: "left" }}>{r.cut.label}</td>
+                      <td style={td}>{r.pw}×{r.ph}</td>
+                      <td style={{ ...td, color: "#64748B" }}>{GRAIN_NAME[r.prodGrain]}</td>
+                      <td style={td}>{r.fullSheets.toLocaleString()}枚</td>
+                      <td style={{ ...td, fontWeight: 600 }}>
+                        {Math.round(r.area / maxArea * 100)}%
+                        {i === 0 && tag("いちばん小さい", "#DCFCE7", "#166534")}
+                        {i === list.length - 1 && list.length > 1 && tag("いちばん大きい", "#F1F5F9", "#475569")}
+                        {isCur && tag("今の紙", "#DBEAFE", "#1D4ED8")}
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+          <div style={{ fontSize: 10, color: "#94A3B8", marginTop: 6, lineHeight: 1.6 }}>
+            候補 {list.length} 件。断裁後の紙1枚に {layout.cols * layout.rows} 面、必要用紙 {layout.sheets.toLocaleString()} 枚（予備なし）から全判の枚数を出しています。
+            印刷機に通せる大きさの制限はまだ入っていません。紙の在庫・銘柄は紙の表で確かめてください。
+          </div>
+        </>
+      )}
+    </Card>
+  );
+}
+
 // ── メインアプリ ──────────────────────────
 export default function App() {
   // 紙サイズ
@@ -1285,6 +1437,21 @@ export default function App() {
     }
     return out;
   }, [manualBase, spareCalc, clampedCols, clampedRows, kuwaeJiri, marginLR, activeColGutters, activeRowGutters]);
+
+  // 用紙の候補：今の面付けをそのまま使う（製品の向きは絵柄の置き方で決まる）
+  const candLayout = useMemo(() => manualBase && manualCount > 0 ? {
+    cols: clampedCols, rows: clampedRows, cellW: manualBase.effW, cellH: manualBase.effH,
+    colGutters: activeColGutters, rowGutters: activeRowGutters, kuwae, kuwaeJiri, marginLR,
+    prodHoriz: manualRotated ? dH : dW, prodVert: manualRotated ? dW : dH,
+    sheets: Math.ceil(copies / manualCount),
+  } : null, [manualBase, manualCount, clampedCols, clampedRows, activeColGutters, activeRowGutters, kuwae, kuwaeJiri, marginLR, manualRotated, dW, dH, copies]);
+  // 候補の行を押したとき：カスタム紙（短辺×長辺）＋紙目＋断裁に切り替える
+  const applyCandidate = (r) => {
+    setPaperPreset(PAPER_SIZES.findIndex(s => s.w === null));
+    setCustomW(Math.min(r.W, r.H)); setCustomH(Math.max(r.W, r.H));
+    setGrain(r.grainAlongLong ? "tate" : "yoko");
+    setCutIdx(r.cutIdx);
+  };
 
   // 複数絵柄計算
   const multiLayout = useMemo(() =>
@@ -1702,6 +1869,8 @@ export default function App() {
                   </div>
                   <LayoutPreview paperW={paperW} paperH={paperH} result={result} rotated={manualRotated} bleed={bleed} kuwae={kuwae} kuwaeJiri={kuwaeJiri} marginLR={marginLR} gutterH={gutterH} gutterV={gutterV} centerLayout={centerLayout} manualCols={clampedCols} manualRows={clampedRows} showWarning={manualBase&&(manualCols>manualBase.cols||manualRows>manualBase.rows)} maxCols={manualBase?manualBase.cols:0} maxRows={manualBase?manualBase.rows:0} svgRef={svgRef} spareCalc={spareCalc} colGutters={activeColGutters} rowGutters={activeRowGutters} grain={effectiveGrain} art={showArt?art:null} artDir={artDir}/>
                 </Card>
+
+                {candLayout && <PaperCandidates layout={candLayout} current={{ paperW, paperH, grainHoriz: effectiveGrain==="tate" }} onApply={applyCandidate}/>}
 
                 {(() => { const sd = ink.arts[artSide] ? artSide : "表"; const pg = (ink.sides.find(([x]) => x === sd) || [])[1];
                   return pg && pg.seps && manualBase ? <SheetPlates page={pg} side={sd} cells={sheetCells} cellW={manualBase.effW} cellH={manualBase.effH} paperW={paperW} paperH={paperH} artDir={artDir}/> : null; })()}
